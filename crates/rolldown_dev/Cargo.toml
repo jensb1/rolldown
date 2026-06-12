@@ -38,4 +38,6 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+rolldown = { workspace = true, features = ["experimental"] }
 rolldown_workspace = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

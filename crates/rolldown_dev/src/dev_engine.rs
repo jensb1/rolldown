@@ -114,7 +114,13 @@ impl DevEngine {
     if let Some(coordinator) = coordinator_state.coordinator.take() {
       let join_handle = tokio::spawn(coordinator.run());
       let coordinator_handle = Box::pin(async move {
-        join_handle.await.unwrap();
+        // A `JoinError` means the coordinator task panicked or was cancelled.
+        // Don't `unwrap()` it: this handle is awaited by the shared engine
+        // future, so a panic here would poison the whole engine. Log it instead
+        // so a dead coordinator surfaces without taking the process down.
+        if let Err(err) = join_handle.await {
+          tracing::error!("dev coordinator task terminated abnormally: {err:?}");
+        }
       }) as PinBoxSendStaticFuture;
       coordinator_state.handle = Some(coordinator_handle.shared());
     }

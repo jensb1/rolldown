@@ -10,7 +10,7 @@ use arcstr::ArcStr;
 use oxc_traverse::traverse_mut;
 use rolldown_common::{
   ClientHmrInput, ClientHmrUpdate, HmrBoundary, HmrBoundaryOutput, HmrPatch, HmrUpdate, ImportKind,
-  Module, ModuleIdx, ModuleTable, ScanMode, WatcherChangeKind,
+  Module, ModuleId, ModuleIdx, ModuleTable, ResolvedId, ScanMode, WatcherChangeKind,
 };
 use rolldown_ecmascript::{EcmaAst, EcmaCompiler, PrintCommentsOptions, PrintOptions};
 use rolldown_ecmascript_utils::AstFactory;
@@ -305,6 +305,45 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     Ok(client_updates)
   }
 
+  /// Look up a lazy-entry proxy module in the cache by its (proxy) id.
+  ///
+  /// Returns its module index and originative resolved id, or `None` if the proxy
+  /// isn't in the cache yet or the entry isn't a normal module.
+  fn lookup_lazy_entry(&self, module_id: &str) -> Option<(ModuleIdx, ResolvedId)> {
+    self.cache.module_id_to_idx.get(module_id).and_then(|state| {
+      let idx = state.idx();
+      let module = &self.module_table().modules[idx];
+      if let Module::Normal(module) = module {
+        Some((idx, module.originative_resolved_id.clone()))
+      } else {
+        None
+      }
+    })
+  }
+
+  /// Run a partial scan for the given resolved ids and merge the result into the
+  /// cache. Shared by the happy path and the not-in-cache fallback in
+  /// `compile_lazy_entry`.
+  async fn partial_scan_and_merge(&mut self, resolved_ids: Vec<ResolvedId>) -> BuildResult<()> {
+    let fetch_mode = ScanMode::Partial(resolved_ids);
+
+    let mut module_loader = ModuleLoader::new(
+      self.fs.clone(),
+      Arc::clone(&self.options),
+      Arc::clone(&self.resolver),
+      Arc::clone(&self.plugin_driver),
+      self.cache,
+      fetch_mode.is_full(),
+      None,
+    )?;
+
+    let module_loader_output = module_loader.fetch_modules(fetch_mode).await?;
+    drop(module_loader);
+
+    self.cache.merge(module_loader_output.into()).map_err(|e| vec![anyhow::anyhow!(e).into()])?;
+    Ok(())
+  }
+
   /// Compile a lazy entry module and return compiled code.
   ///
   /// This is called when a dynamically imported module is first requested at runtime.
@@ -320,7 +359,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
   /// The compiled JavaScript code as a string
   ///
   /// # Errors
-  /// - If the module is not found in the cache (should be present from initial build)
+  /// - If the module can't be found or fetched even after the fallback partial scan
   /// - If the partial scan fails
   /// - If code generation fails
   pub async fn compile_lazy_entry(
@@ -339,42 +378,41 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     // The proxy has been marked as fetched, so the lazy compilation plugin's load hook
     // will return the fetched template which imports the real module.
 
-    // 1. Get the originative resolved_id from the cached module
-    // The proxy module should already be in the cache from the initial build.
-    let (entry_module_idx, resolved_id) = self
-      .cache
-      .module_id_to_idx
-      .get(module_id)
-      .and_then(|state| {
-        let idx = state.idx();
-        let module = &self.module_table().modules[idx];
-        if let Module::Normal(module) = module {
-          Some((idx, module.originative_resolved_id.clone()))
-        } else {
-          None
-        }
-      })
-      .ok_or_else(|| {
-        vec![anyhow::anyhow!("Lazy entry module not found in cache. module_id={module_id}").into()]
-      })?;
+    // 1. Get the originative resolved_id from the cached module.
+    //
+    // The proxy module is normally in the cache already from the initial build.
+    // But a client can request a brand-new lazy entry BEFORE the parent's
+    // rebuild has merged it (a sub-second race), or the parent rebuild may have
+    // been missed entirely (e.g. a file watch that silently died on an
+    // atomic-rename writer). Rather than erroring out, fall back to a partial
+    // scan of the proxy id itself so the lazy path is self-sufficient instead of
+    // rebuild-dependent.
+    let (entry_module_idx, resolved_id) = match self.lookup_lazy_entry(module_id) {
+      Some(found) => found,
+      None => {
+        tracing::debug!(
+          target: "hmr",
+          "compile_lazy_entry: {module_id} not in cache; falling back to a partial scan",
+        );
+        // Synthesize a ResolvedId for the proxy id. The lazy plugin's load hook
+        // keys on the `?rolldown-lazy` query carried in the id, and the loader
+        // re-detects the real module format on parse, so dummy metadata is fine.
+        let mut proxy_resolved_id = ResolvedId::make_dummy();
+        proxy_resolved_id.id = ModuleId::from(module_id);
+        self.partial_scan_and_merge(vec![proxy_resolved_id]).await?;
+        self.lookup_lazy_entry(module_id).ok_or_else(|| {
+          vec![
+            anyhow::anyhow!(
+              "Lazy entry module not found in cache after fallback scan. module_id={module_id}"
+            )
+            .into(),
+          ]
+        })?
+      }
+    };
 
     // 2. Trigger a partial scan to fetch the module and its dependencies
-    let fetch_mode = ScanMode::Partial(vec![resolved_id]);
-
-    let mut module_loader = ModuleLoader::new(
-      self.fs.clone(),
-      Arc::clone(&self.options),
-      Arc::clone(&self.resolver),
-      Arc::clone(&self.plugin_driver),
-      self.cache,
-      fetch_mode.is_full(),
-      None,
-    )?;
-
-    let module_loader_output = module_loader.fetch_modules(fetch_mode).await?;
-    drop(module_loader);
-
-    self.cache.merge(module_loader_output.into()).map_err(|e| vec![anyhow::anyhow!(e).into()])?;
+    self.partial_scan_and_merge(vec![resolved_id]).await?;
 
     let options = Arc::clone(&self.options);
     self.cache.update_defer_sync_data(&options).await?;

@@ -36,10 +36,13 @@ impl ScanStageCache {
     self.snapshot = Some(cache);
   }
 
-  /// # Panic
-  /// - if the snapshot is unset
-  pub fn get_snapshot_mut(&mut self) -> &mut NormalizedScanStageOutput {
-    self.snapshot.as_mut().unwrap()
+  /// Returns an error (rather than panicking) if the cache snapshot is unset, so
+  /// one bad dev cycle can't poison the whole engine.
+  pub fn get_snapshot_mut(&mut self) -> BuildResult<&mut NormalizedScanStageOutput> {
+    self
+      .snapshot
+      .as_mut()
+      .ok_or_else(|| vec![anyhow::anyhow!("scan stage cache snapshot is unset").into()].into())
   }
 
   /// Useful when workarounding rustc borrow rules
@@ -224,16 +227,19 @@ impl ScanStageCache {
     }
   }
 
-  /// # Panic
-  /// the function will panic if cache is unset
-  pub fn create_output(&mut self) -> NormalizedScanStageOutput {
-    let cache = self.snapshot.as_mut().unwrap();
+  /// Returns an error (rather than panicking) if the cache snapshot is unset, so
+  /// one bad dev cycle can't poison the whole engine.
+  pub fn create_output(&mut self) -> BuildResult<NormalizedScanStageOutput> {
+    let cache = self
+      .snapshot
+      .as_mut()
+      .ok_or_else(|| vec![anyhow::anyhow!("scan stage cache snapshot is unset").into()])?;
     // Only clone the mutated part of symbol_ref_db
     let symbol_ref_db_partial = cache.symbol_ref_db.clone_without_scoping();
     let symbol_ref_db = std::mem::take(&mut cache.symbol_ref_db);
     cache.symbol_ref_db = symbol_ref_db_partial;
 
-    NormalizedScanStageOutput {
+    Ok(NormalizedScanStageOutput {
       module_table: cache.module_table.clone(),
       index_ecma_ast: {
         let item = cache
@@ -259,6 +265,6 @@ impl ScanStageCache {
       user_defined_entry_modules: cache.user_defined_entry_modules.clone(),
       tla_module_count: cache.tla_module_count,
       tla_keyword_span_map: cache.tla_keyword_span_map.clone(),
-    }
+    })
   }
 }
