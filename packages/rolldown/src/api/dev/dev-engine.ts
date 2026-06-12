@@ -25,6 +25,15 @@ export class DevEngine {
     devOptions: DevOptions = {},
   ): Promise<DevEngine> {
     inputOptions = await PluginDriver.callOptionsHook(inputOptions);
+    // The dev engine's HMR pipeline reads the scan-stage cache
+    // (`ScanStageCache`) when computing updates for changed modules; without
+    // `incrementalBuild` the cache snapshot is never populated and HMR either
+    // no-ops or panics (`scan_stage_cache.rs` `get_snapshot()` on `None`).
+    // Default it on for dev — callers can still override explicitly.
+    inputOptions.experimental = {
+      incrementalBuild: true,
+      ...inputOptions.experimental,
+    };
     const options = await createBundlerOptions(inputOptions, outputOptions, false);
 
     const userOnHmrUpdates = devOptions.onHmrUpdates;

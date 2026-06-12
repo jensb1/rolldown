@@ -270,6 +270,15 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
       // - Only add watch files for files read from disk.
       // - Add watch files as early as possible for we might be able to recover from build errors.
       self.ctx.plugin_driver.watch_files.insert(self.resolved_id.id.as_arc_str().clone());
+    } else if !self.resolved_id.id.starts_with('\0')
+      && std::path::Path::new(self.resolved_id.id.as_str()).is_file()
+    {
+      // The source came from a plugin `load` hook, but the id is a real file
+      // on disk (common for JS plugins that read & return file contents, e.g.
+      // framework dev-server bridges). Watch it too — otherwise edits to such
+      // modules are invisible to dev-mode HMR. Virtual ids (`\0`-prefixed or
+      // ids that don't resolve to an existing file) are still skipped.
+      self.ctx.plugin_driver.watch_files.insert(self.resolved_id.id.as_arc_str().clone());
     }
     let (source, mut module_type) = result.map_err(|err| {
       downcast_napi_error_diagnostics(err).unwrap_or_else(|e| {
