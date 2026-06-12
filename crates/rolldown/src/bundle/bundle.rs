@@ -255,7 +255,7 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
 
     self.cache.merge(output)?;
     self.cache.update_defer_sync_data(&self.options).await?;
-    Ok(self.cache.create_output())
+    self.cache.create_output()
   }
 
   async fn bundle_up(
@@ -277,7 +277,7 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
     // performance; reinstate it here, before the fallible steps below, so the
     // cache stays whole on their `Err` paths.
     // See meta/design/bundler-data-lifecycle.md ("Cache integrity on a failed build").
-    self.merge_immutable_fields_for_cache(link_stage_output.symbol_db);
+    self.merge_immutable_fields_for_cache(link_stage_output.symbol_db)?;
 
     if let Err(errors) = &bundle_output {
       debug_assert!(errors.iter().all(|e| e.severity() == Severity::Error));
@@ -313,11 +313,11 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
     Ok(output)
   }
 
-  fn merge_immutable_fields_for_cache(&mut self, symbol_db: SymbolRefDb) {
+  fn merge_immutable_fields_for_cache(&mut self, symbol_db: SymbolRefDb) -> BuildResult<()> {
     if !self.options.experimental.is_incremental_build_enabled() {
-      return;
+      return Ok(());
     }
-    let snapshot = self.cache.get_snapshot_mut();
+    let snapshot = self.cache.get_snapshot_mut()?;
     for (idx, symbol_ref_db) in symbol_db.into_inner().into_iter_enumerated() {
       let Some(db_for_module) = symbol_ref_db else {
         continue;
@@ -325,6 +325,7 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
       let cache_db = snapshot.symbol_ref_db.local_db_mut(idx);
       cache_db.merge_from_build(db_for_module);
     }
+    Ok(())
   }
 
   fn trace_action_module_graph_ready(scan_stage_output: &NormalizedScanStageOutput) {
