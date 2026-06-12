@@ -211,6 +211,83 @@ test.concurrent(
   },
 );
 
+// Atomic-rename write: write a temp file in the same directory, then rename it
+// over the target. This is how TanStack Router regenerates routeTree.gen.ts,
+// how editors do atomic saves, and how most codegen tools write — it replaces
+// the target's inode.
+function atomicWrite(filePath: string, content: string) {
+  const tmp = `${filePath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  fs.writeFileSync(tmp, content);
+  fs.renameSync(tmp, filePath);
+}
+
+// Regression test for the atomic-rename watch-death bug (jensb1/rolldown#1):
+// a per-FILE inotify watch follows the inode, so an atomic-rename writer orphans
+// the watch and it never fires again. We now watch the parent DIRECTORY, which
+// survives child renames.
+//
+// This MUST use the native recommended watcher (no polling): PollWatcher stats
+// by path and so never exhibited the bug — a polling test couldn't catch a
+// regression here. Native FS events are timing-sensitive, hence the retries.
+test(
+  'dev watch survives atomic-rename writers',
+  { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+  async ({ task, expect, onTestFinished }) => {
+    const retryCount = task.result?.retryCount ?? 0;
+    const { dir: cwd } = createTestWithMultiFiles('dev-atomic-rename', retryCount, {
+      'main.js': `import './dep.js'\nconsole.log(1)`,
+      'dep.js': `export const dep = 1`,
+    });
+    const depPath = path.join(cwd, 'dep.js');
+
+    const onOutput = vi.fn();
+    const onHmrUpdates = vi.fn();
+    // Call _dev directly so we get the native watcher (the dev() wrapper forces
+    // polling for CI stability, which would mask this bug).
+    const engine = await _dev(
+      {
+        cwd,
+        input: 'main.js',
+        experimental: { devMode: true },
+      },
+      { dir: path.join(cwd, 'dist') },
+      {
+        onOutput,
+        onHmrUpdates,
+        watch: { usePolling: false },
+      },
+    );
+    onTestFinished(async () => {
+      await engine.close();
+      if (!process.env.CI) {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+
+    await engine.run();
+    await expect.poll(() => onOutput).toHaveBeenCalled();
+
+    // 1. Atomic-rename write to dep.js. On the old per-file watch this orphans
+    //    the watch (the inode is replaced) and no HMR event ever fires.
+    onHmrUpdates.mockClear();
+    await sleep(200);
+    atomicWrite(depPath, `export const dep = 2`);
+    await expect
+      .poll(() => onHmrUpdates, { timeout: 10_000 })
+      .toHaveBeenCalled();
+
+    // 2. The discriminator from issue #1: after the first rename, even an
+    //    in-place edit to the same path produced no event on the buggy watch.
+    //    With directory watching the watch survives and this fires.
+    onHmrUpdates.mockClear();
+    await sleep(200);
+    fs.writeFileSync(depPath, `export const dep = 3`);
+    await expect
+      .poll(() => onHmrUpdates, { timeout: 10_000 })
+      .toHaveBeenCalled();
+  },
+);
+
 function createTestInputAndOutput(testLabel: string, retryCount: number) {
   const uniqueId = crypto.randomUUID().slice(0, 8);
   const dirname = `${testLabel}-${uniqueId}-retry${retryCount}`;

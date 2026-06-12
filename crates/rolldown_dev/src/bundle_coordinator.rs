@@ -37,7 +37,20 @@ pub struct BundleCoordinator {
   next_hmr_patch_id: Arc<AtomicU32>,
   rx: CoordinatorReceiver,
   watcher: StdMutex<DynFsWatcher>,
+  /// The authoritative set of files we care about. Used as the filter key for
+  /// incoming watcher events (we watch *directories*, not files — see
+  /// `watched_dirs` — so events arrive for every child of a watched dir and must
+  /// be narrowed back down to this set).
   watched_files: FxDashSet<ArcStr>,
+  /// Parent directories we have registered watches on (deduped).
+  ///
+  /// We watch directories rather than the files themselves because an inotify
+  /// file-watch follows the **inode**: an atomic-rename writer (write temp →
+  /// `rename()` over target — TanStack Router's `routeTree.gen.ts`, editor
+  /// atomic saves, most codegen) replaces the inode and the watch silently
+  /// follows the dead inode, never firing again. Directory watches survive
+  /// child renames and see the temp→target rename as create/modify events.
+  watched_dirs: FxDashSet<ArcStr>,
   /// Tracks the state of the initial build
   state: CoordinatorState,
   /// File changes that arrived during initial build
@@ -62,6 +75,7 @@ impl BundleCoordinator {
       rx,
       watcher: StdMutex::new(watcher),
       watched_files: FxDashSet::default(),
+      watched_dirs: FxDashSet::default(),
       state: CoordinatorState::Initialized,
       queued_file_changes_waited_for_full_build: FxIndexMap::default(),
       // Initialize build state with initial build task
@@ -189,6 +203,18 @@ impl BundleCoordinator {
             _ => {}
           }
         });
+
+        // We watch directories, not files, so events arrive for every child of
+        // a watched directory — temp files from atomic-rename writers, editor
+        // swap files, sibling sources not in this build. Narrow back down to the
+        // files we actually track. Unmatched changes would otherwise schedule
+        // no-op build cycles (the HMR stage already filters them to `Noop`, but
+        // it still spins up a full rebuild task to discover that).
+        //
+        // The atomically-renamed target itself passes this filter: its path IS
+        // a tracked file. Deletes of tracked files also pass (their importer
+        // fan-out is handled downstream).
+        changed_files.retain(|path, _| self.is_watched_file(path));
 
         self.handle_file_changes(changed_files).await;
       }
@@ -454,6 +480,21 @@ impl BundleCoordinator {
     self.state = new_state;
   }
 
+  /// Whether a path delivered by the (directory) watcher is one of the files we
+  /// actually track. Notify event paths are absolute; `watched_files` stores the
+  /// raw watch-file ids. On Linux/macOS those are already `/`-separated, but we
+  /// also check the slash-normalized form so the comparison holds on Windows and
+  /// matches the downstream convention in `HmrStage`.
+  fn is_watched_file(&self, path: &std::path::Path) -> bool {
+    if self.watched_files.contains(path.to_string_lossy().as_ref()) {
+      return true;
+    }
+    if let Some(slashed) = path.to_slash() {
+      return self.watched_files.contains(slashed.as_ref());
+    }
+    false
+  }
+
   /// Update watcher paths based on current build output
   async fn update_watch_paths(&self) -> BuildResult<()> {
     let bundler = self.bundler.lock().await;
@@ -467,18 +508,41 @@ impl BundleCoordinator {
     let mut paths_mut = watcher.paths_mut();
     for watch_file in watch_files.iter() {
       let watch_file = &**watch_file;
+      // Virtual ids (`\0`-prefixed, plugin-synthesized) have no on-disk path to
+      // watch. They were already kept out of `watch_files` by the plugin-loaded
+      // fs-module fix, but guard defensively so we never feed one to notify.
+      if watch_file.starts_with('\0') {
+        continue;
+      }
       if !self.watched_files.contains(watch_file)
         && pattern_filter::filter(exclude, include, watch_file, &cwd).inner()
       {
+        // Record the file so incoming directory events can be filtered back
+        // down to the files we actually care about (see `handle_watch_event`).
         self.watched_files.insert(watch_file.to_string().into());
-        // A single unwatchable path (deleted file, permission, virtual id
-        // that slipped through) must not poison registration of every
-        // other path: `?` here aborted the loop BEFORE `commit()`, leaving
-        // the dev engine with ZERO file watches for the process lifetime —
-        // HMR appears completely dead. Iteration order over the watch-file
-        // set is non-deterministic, so the failure was intermittent.
-        if let Err(err) = paths_mut.add(watch_file.as_path(), RecursiveMode::NonRecursive) {
-          tracing::warn!("failed to watch {watch_file}: {err}; continuing");
+
+        // Watch the file's PARENT DIRECTORY, not the file. An inotify file-watch
+        // follows the inode, so an atomic-rename writer (temp + `rename()` over
+        // target) silently orphans the watch — it never fires again for that
+        // path. A non-recursive directory watch survives child renames and sees
+        // the temp→target rename as create/modify events on the child. Watch
+        // count stays bounded by the number of distinct parent directories.
+        let Some(parent) = watch_file.as_path().parent() else {
+          continue;
+        };
+        let parent_key = parent.to_string_lossy();
+        if self.watched_dirs.contains(parent_key.as_ref()) {
+          continue;
+        }
+        self.watched_dirs.insert(ArcStr::from(parent_key.as_ref()));
+        // A single unwatchable path (deleted dir, permission) must not poison
+        // registration of every other path: a `?` here would abort the loop
+        // BEFORE `commit()`, leaving the dev engine with ZERO watches for the
+        // process lifetime — HMR appears completely dead. Iteration order over
+        // the watch-file set is non-deterministic, so the failure was
+        // intermittent.
+        if let Err(err) = paths_mut.add(parent, RecursiveMode::NonRecursive) {
+          tracing::warn!("failed to watch directory {}: {err}; continuing", parent.display());
         }
       }
     }
