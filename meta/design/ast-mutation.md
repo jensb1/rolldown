@@ -29,9 +29,13 @@ Important constraints:
 - `NodeId` is only unique within a single AST. Any table that combines records from multiple modules must key by `(ModuleIdx, NodeId)`.
 - `NodeId` is meaningful only after semantic analysis has assigned ids. Rolldown's normal scan path is post-semantic, so scan-created records are valid.
 - Synthetic/default nodes use `NodeId::DUMMY` unless ids are assigned later. Do not insert cross-pass side-table records for synthetic `DUMMY` nodes.
+- `NodeId::DUMMY` equals `NodeId::ROOT` (both are `0`, the `Program` node's id). `DUMMY` probes from synthesized nodes only miss because no side table records a `Program`-level entry — never add a `Program`-keyed entry to a per-module `NodeId` table.
 - Cloned post-semantic nodes can preserve the original node id unless the clone is reset or semantic information is rebuilt. Treat cloned nodes as identity-sensitive.
 
-Rolldown relies on that last point deliberately. Both the incremental-build cache (`NormalizedScanStageOutput::make_copy`) and HMR finalize a _clone_ of the scanned AST, produced by `EcmaAst::clone_with_another_arena` into a fresh allocator. That clone uses oxc's `clone_in_with_semantic_ids` rather than plain `clone_in` (which would reset every id to `NodeId::DUMMY`), so the copied nodes keep their original ids. This is what lets the "same post-semantic AST" guarantee hold even when the finalizer mutates a different allocation than the one scan walked.
+Two paths finalize a _clone_ of the scanned AST, produced by `EcmaAst::clone_with_another_arena` into a fresh allocator, and they satisfy the "same post-semantic AST" guarantee through different mechanisms:
+
+- **Cache path — id preservation.** The incremental-build cache (`NormalizedScanStageOutput::make_copy`, `ScanStageCache::create_output`) hands its clones to the link stage and `ScopeHoistingFinalizer`, which reuse scan-time scoping and never re-run semantic. The clone itself must carry the scan-time ids — this is why `clone_with_another_arena` uses oxc's `clone_in_with_semantic_ids` rather than plain `clone_in`, which would reset every id to `NodeId::DUMMY` and silently break every lookup.
+- **HMR path — deterministic re-derivation.** The HMR renderers in `crates/rolldown/src/hmr/hmr_stage.rs` clone and then immediately run `EcmaAst::make_semantic` on the clone, which re-stamps every `NodeId`; the ids the clone preserved are overwritten before any lookup. Lookups still hit because `SemanticBuilder` numbers nodes purely by traversal order, so an unmutated clone of the same tree shape re-derives exactly the scan-time ids. Two invariants keep this true: nothing may mutate the clone before `make_semantic` runs, and oxc's numbering must remain a pure function of tree shape (true as of oxc 0.135 — builder options such as `with_cfg` / `with_enum_eval` do not affect numbering). Breaking either shifts ids silently: the indexing lookups (`module.imports[&…]`) panic, the `.get()` lookups silently skip rewrites.
 
 ## Current NodeId-Keyed Tables
 
@@ -80,7 +84,7 @@ Do not store `Address` in module metadata, entry metadata, or link-stage tables 
 
 ## Pre-Scan Span Normalization
 
-`PreProcessor` still rewrites duplicate spans for a targeted set of node kinds before semantic information is rebuilt. This remains useful for source-position behavior and for older code paths that still assume certain spans are unique, but it is no longer the identity mechanism for the cross-pass rewrite tables listed above.
+`PreProcessor` still rewrites duplicate spans for a targeted set of node kinds before semantic information is rebuilt. After the `NodeId` migration, pairwise span uniqueness no longer backs any identity table; the machinery's one remaining functional job is keeping the synthetic span out of scanned ASTs. `SPAN` (`0..0`) is pre-seeded into the visited set, so nodes `PreProcessor` itself creates with `SPAN` (e.g. the transposed `require(a ? 'x' : 'y')` calls) are rewritten to fresh non-zero empty spans. That upholds the `span.is_unspanned()` checks that mean "synthesized by the finalizer": the global-`require` rewrite guard in `crates/rolldown/src/module_finalizers/mod.rs` and the member-expression-chain guard in `crates/rolldown/src/ast_scanner/impl_visit.rs`. Shrinking the machinery down to that single job is a candidate follow-up cleanup.
 
 The practical rule is simple: treat `Span` as location, `NodeId` as same-AST node identity, and `(ModuleIdx, NodeId)` as cross-module node identity.
 
