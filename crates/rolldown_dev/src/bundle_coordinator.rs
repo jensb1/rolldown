@@ -471,7 +471,15 @@ impl BundleCoordinator {
         && pattern_filter::filter(exclude, include, watch_file, &cwd).inner()
       {
         self.watched_files.insert(watch_file.to_string().into());
-        paths_mut.add(watch_file.as_path(), RecursiveMode::NonRecursive)?;
+        // A single unwatchable path (deleted file, permission, virtual id
+        // that slipped through) must not poison registration of every
+        // other path: `?` here aborted the loop BEFORE `commit()`, leaving
+        // the dev engine with ZERO file watches for the process lifetime —
+        // HMR appears completely dead. Iteration order over the watch-file
+        // set is non-deterministic, so the failure was intermittent.
+        if let Err(err) = paths_mut.add(watch_file.as_path(), RecursiveMode::NonRecursive) {
+          tracing::warn!("failed to watch {watch_file}: {err}; continuing");
+        }
       }
     }
     paths_mut.commit()?;

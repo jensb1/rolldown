@@ -1,6 +1,6 @@
 {
   "name": "rolldown",
-  "version": "1.1.1",
+  "version": "1.1.1-wvr.2",
   "description": "Fast JavaScript/TypeScript bundler in Rust with Rollup-compatible API.",
   "keywords": [
     "bundler",
@@ -34,114 +34,37 @@
     "#parallel-plugin-worker": "./dist/parallel-plugin-worker.mjs"
   },
   "exports": {
-    ".": {
-      "dev": "./src/index.ts",
-      "default": "./dist/index.mjs"
-    },
-    "./config": {
-      "dev": "./src/config.ts",
-      "default": "./dist/config.mjs"
-    },
-    "./experimental": {
-      "dev": "./src/experimental-index.ts",
-      "default": "./dist/experimental-index.mjs"
-    },
+    ".": "./dist/index.mjs",
+    "./config": "./dist/config.mjs",
+    "./experimental": "./dist/experimental-index.mjs",
     "./experimental/runtime-types": {
       "types": "./dist/experimental-runtime-types.d.ts"
     },
-    "./filter": {
-      "dev": "./src/filter-index.ts",
-      "default": "./dist/filter-index.mjs"
-    },
-    "./getLogFilter": {
-      "dev": "./src/get-log-filter.ts",
-      "default": "./dist/get-log-filter.mjs"
-    },
-    "./parallelPlugin": {
-      "dev": "./src/parallel-plugin.ts",
-      "default": "./dist/parallel-plugin.mjs"
-    },
-    "./parseAst": {
-      "dev": "./src/parse-ast-index.ts",
-      "default": "./dist/parse-ast-index.mjs"
-    },
+    "./filter": "./dist/filter-index.mjs",
+    "./getLogFilter": "./dist/get-log-filter.mjs",
+    "./parallelPlugin": "./dist/parallel-plugin.mjs",
+    "./parseAst": "./dist/parse-ast-index.mjs",
     "./package.json": "./package.json",
-    "./plugins": {
-      "dev": "./src/plugins-index.ts",
-      "default": "./dist/plugins-index.mjs"
-    },
-    "./utils": {
-      "dev": "./src/utils-index.ts",
-      "default": "./dist/utils-index.mjs"
-    }
+    "./plugins": "./dist/plugins-index.mjs",
+    "./utils": "./dist/utils-index.mjs"
   },
   "publishConfig": {
-    "exports": {
-      ".": "./dist/index.mjs",
-      "./config": "./dist/config.mjs",
-      "./experimental": "./dist/experimental-index.mjs",
-      "./experimental/runtime-types": {
-        "types": "./dist/experimental-runtime-types.d.ts"
-      },
-      "./filter": "./dist/filter-index.mjs",
-      "./getLogFilter": "./dist/get-log-filter.mjs",
-      "./parallelPlugin": "./dist/parallel-plugin.mjs",
-      "./parseAst": "./dist/parse-ast-index.mjs",
-      "./package.json": "./package.json",
-      "./plugins": "./dist/plugins-index.mjs",
-      "./utils": "./dist/utils-index.mjs"
-    },
     "access": "public",
-    "registry": "https://registry.npmjs.org/"
-  },
-  "scripts": {
-    "# Scrips for binding #": "_",
-    "artifacts": "napi artifacts --cwd ./src --package-json-path ../package.json -o=../artifacts --npm-dir ../npm",
-    "build-binding": "oxnode ./build-binding.ts",
-    "build-binding:release": "pnpm build-binding --release",
-    "build-binding:profile": "pnpm build-binding --profile profile",
-    "build-binding:wasi": "pnpm build-binding --target wasm32-wasip1-threads",
-    "build-binding:wasi:release": "pnpm build-binding --profile release-wasi --target wasm32-wasip1-threads",
-    "# Scrips for node #": "_",
-    "build-node": "node --enable-source-maps --import @oxc-node/core/register -C dev ./build.ts",
-    "build-types-check": "tsc -p ./tsconfig.check.json",
-    "build-js-glue": "pnpm run --sequential '/^build-(node|types-check)$/'",
-    "build-native:debug": "pnpm run --sequential '/^build-(binding|js-glue)$/'",
-    "build-native:release": "pnpm run --sequential '/^build-(binding:release|js-glue)$/'",
-    "build-native:profile": "pnpm run build-binding:profile && pnpm run build-js-glue",
-    "build-native:memory-profile": "pnpm run build-binding:profile --features default_global_allocator && pnpm run build-js-glue",
-    "build-wasi:debug": "TARGET='rolldown-wasi' pnpm run --sequential '/^build-(binding|binding:wasi|node)$/'",
-    "build-wasi:release": "TARGET='rolldown-wasi' pnpm run --sequential '/^build-(binding|binding:wasi:release|node)$/'",
-    "build-browser-pkg:debug": "TARGET='browser' pnpm run --sequential '/^build-(binding:wasi|node)$/'",
-    "build-browser-pkg:release": "TARGET='browser' pnpm run --sequential '/^build-(binding:wasi:release|node)$/'",
-    "# Scrips for docs #": "_",
-    "prepublishOnly": "napi pre-publish -t npm --no-gh-release",
-    "publint": "publint ."
+    "registry": "http://localhost:14873"
   },
   "dependencies": {
-    "@oxc-project/types": "catalog:",
-    "@rolldown/pluginutils": "catalog:"
+    "@oxc-project/types": "=0.135.0",
+    "@rolldown/pluginutils": "^1.0.0"
   },
-  "devDependencies": {
-    "@napi-rs/cli": "catalog:",
-    "@napi-rs/wasm-runtime": "catalog:",
-    "@oxc-node/cli": "catalog:",
-    "@rollup/plugin-json": "catalog:",
-    "buble": "catalog:",
-    "cac": "catalog:",
-    "consola": "catalog:",
-    "execa": "catalog:",
-    "glob": "catalog:",
-    "oxc-parser": "catalog:",
-    "pathe": "catalog:",
-    "remeda": "catalog:",
-    "rolldown": "workspace:*",
-    "rolldown-plugin-dts": "catalog:",
-    "rollup": "catalog:",
-    "signal-exit": "catalog:",
-    "source-map": "catalog:",
-    "typescript": "catalog:",
-    "valibot": "catalog:"
+  "optionalDependencies": {
+    "@rolldown/binding-darwin-arm64": "1.1.1",
+    "@rolldown/binding-darwin-x64": "1.1.1",
+    "@rolldown/binding-linux-arm64-gnu": "1.1.1",
+    "@rolldown/binding-linux-arm64-musl": "1.1.1",
+    "@rolldown/binding-linux-x64-gnu": "1.1.1-wvr.2",
+    "@rolldown/binding-linux-x64-musl": "1.1.1",
+    "@rolldown/binding-wasm32-wasi": "1.1.1",
+    "@rolldown/binding-win32-x64-msvc": "1.1.1"
   },
   "napi": {
     "binaryName": "rolldown-binding",
