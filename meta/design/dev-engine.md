@@ -17,6 +17,92 @@ implementation, not the narrative of any particular change.
 
 ---
 
+## Design principles
+
+Four principles govern when the dev engine rebuilds and how its errors
+flow out to the binding consumer. They define rolldown_dev's contract
+with its consumer (typically Vite) and constrain the implementation in
+§7, §13, and §16.
+
+### 1. Conservative rebuilds
+
+Rebuilds happen only when the bundle is **stale** — when input has
+changed since the last build attempt. Page access and browser
+reconnect on their own never trigger a rebuild. In particular: if the
+previous build failed, an access request does not retry — without new
+input the same error would recur.
+
+Realized in: `BundleCoordinator::ensure_latest_bundle_output` returning
+`None` for `Failed` / `FullBuildFailed` (§13b, §13e).
+
+### 2. Errors are emitted on every build
+
+rolldown_dev surfaces build errors to the binding consumer on every
+build via the `on_output` / `on_hmr_updates` callbacks (§16b). It never
+silently retries past an error, never silently swallows one, and never
+caches one across requests — rolldown_dev is stateless across HTTP
+requests. The binding consumer (Vite) is responsible for retaining the
+most recent error and replaying it on each client reconnect, so the
+error overlay appears even after a browser refresh.
+
+Vite-side realization (in `fullBundleEnvironment.ts`): a single
+`lastBuildError: Error | null` field caches the most recent error from
+**either** channel — it is set in both `onOutput` (full-build errors)
+and `onHmrUpdates` (HMR errors), and cleared back to `null` on a
+successful build from **either** channel (a successful `onOutput` _or_
+a successful `onHmrUpdates`, since an HMR patch that computes cleanly
+supersedes a previously cached error). It is replayed on the **`vite:client:connect`**
+event for every freshly connected client (including a post-refresh
+reconnect), so the error overlay reappears after a browser refresh.
+The two channels differ only in their _live_
+delivery: an `onOutput` error is additionally logged to the terminal
+(`logger.error`) so a build break is visible without a browser, and is
+broadcast to all clients via `hot.send`; an `onHmrUpdates` error is sent
+to each connected client individually and is not logged to the terminal.
+
+### 3. File changes are the only recovery trigger
+
+After a failed build, the engine waits for a file change before
+rebuilding. Both Vite config edits and user-land source edits are
+valid triggers. Inside rolldown_dev nothing else counts as recovery —
+not page refresh, not elapsed time, not manual UI dismissal:
+`ensure_latest_bundle_output` no-ops in every failed state (§13b), so
+access never rebuilds on its own.
+
+**One consumer-side exception — page refresh after an HMR-stage
+failure.** When the last failure originated in HMR generation
+(`last_error_stage == Hmr`), the consumer is permitted to treat a page
+refresh as a recovery trigger: on access it calls `triggerFullBuild`
+(§13e) to force a full rebuild that bypasses the possibly-buggy HMR
+path, instead of replaying the cached error. This stays scoped to the
+consumer — rolldown_dev itself does not change behavior; the escalation
+is the consumer's decision, keyed on the `last_error_stage` it reads
+from `BundleState` (§12). A `Rebuild`-stage or full-build failure gets
+no such exception — only a file change recovers those. (Wired up in the
+in-repo reference consumer: `triggerBundleRegenerationIfStale` in
+`packages/test-dev-server/src/environments/full-bundle-dev-environment.ts`.)
+
+Realized in: `handle_file_changes` (§7) is the sole producer of
+post-failure rebuild tasks. `triggerFullBuild` (§13e) is an explicit
+escape hatch for cases the watcher cannot observe (e.g. missing-import
+resolution; see Unresolved Questions).
+
+Corollary: a file change after a failed build must schedule work that
+can undo the failure. In practice this means tracking where the
+failure originated (HMR computation vs incremental rebuild) so the
+next task covers the stage that broke (§7).
+
+### 4. Build errors are recoverable; panics are bugs
+
+Every error reaching the consumer via `on_output` / `on_hmr_updates`
+is treated as a **user error** — caused by source code or plugin
+behavior, recoverable by editing source. Rolldown and Vite themselves
+are assumed bug-free in this model. The only state not recoverable
+through a file-change cycle is a panic, which signals an invariant
+violation in rolldown_dev itself (§16g).
+
+---
+
 ## 1. Components and layering
 
 The dev engine is built from four cooperating pieces, all in
@@ -102,7 +188,7 @@ coordinator is one of these messages:
 pub enum CoordinatorMsg {
   WatchEvent(FsEventResult),                 // raw fs-watcher event batch
   BundleCompleted {                          // a BundlingTask finished
-    has_encountered_error: bool,
+    error_stage: Option<ErrorStage>,         // None on success; see §10
     has_generated_bundle_output: bool,
   },
   ScheduleBuildIfStale { reply: … },         // ask coordinator to drain its queue
@@ -154,7 +240,7 @@ pub enum CoordinatorState {
   FullBuildInProgress,
   FullBuildFailed,
   InProgress,
-  Failed,
+  Failed { last_error_stage: ErrorStage },
 }
 ```
 
@@ -169,63 +255,84 @@ two halves joined by `Idle`:
 
 ### State meanings
 
-| State                 | Meaning                                                            |
-| --------------------- | ------------------------------------------------------------------ |
-| `Initialized`         | Constructed but `run()` not yet entered. Transient.                |
-| `FullBuildInProgress` | The initial `TaskInput::FullBuild` is running.                     |
-| `FullBuildFailed`     | The initial full build errored. No usable output exists at all.    |
-| `Idle`                | No build running; last build (if any) succeeded.                   |
-| `InProgress`          | An incremental task (`Hmr` / `HmrRebuild` / `Rebuild`) is running. |
-| `Failed`              | The last incremental task errored.                                 |
+| State                         | Meaning                                                                                     |
+| ----------------------------- | ------------------------------------------------------------------------------------------- |
+| `Initialized`                 | Constructed but `run()` not yet entered. Transient.                                         |
+| `FullBuildInProgress`         | The initial `TaskInput::FullBuild` is running.                                              |
+| `FullBuildFailed`             | The initial full build errored. No usable output exists at all.                             |
+| `Idle`                        | No build running; last build (if any) succeeded.                                            |
+| `InProgress`                  | An incremental task (`Hmr` / `HmrRebuild` / `Rebuild`) is running.                          |
+| `Failed { last_error_stage }` | The last incremental task errored; `last_error_stage` records which stage produced it (§7). |
 
 ### Transition map
 
-```
-            ┌──────────────┐
-            │ Initialized  │  (constructor: BundleCoordinator::new)
-            └──────┬───────┘
-                   │ run() entry: push TaskInput::FullBuild,
-                   │ set state=Idle, schedule_build_if_stale()
-                   ▼
-        ┌────────────────────┐
-        │        Idle        │ ◄──────────────────────────────┐
-        └─────────┬──────────┘                                │
-                  │ schedule_build_if_stale pops a task:      │
-                  │   FullBuild → FullBuildInProgress         │
-                  │   else      → InProgress                  │
-        ┌─────────┴──────────┐                                │
-        ▼                    ▼                                │
-┌───────────────────┐  ┌───────────────────┐                  │
-│FullBuildInProgress│  │    InProgress     │                  │
-└─────────┬─────────┘  └─────────┬─────────┘                  │
-          │ BundleCompleted      │ BundleCompleted            │
-          │  err → FullBuildFailed│  err → Failed             │
-          │  ok  → Idle ─────────┼──ok──→ Idle ───────────────┤
-          ▼                      ▼  (then schedule_build_if_  │
-┌───────────────────┐  ┌───────────────────┐    stale always)│
-│  FullBuildFailed  │  │      Failed       │                  │
-└─────────┬─────────┘  └─────────┬─────────┘                  │
-          │ next file change:    │ next file change:          │
-          │  queue FullBuild,    │  queue Hmr/HmrRebuild,     │
-          │  schedule →          │  schedule →                │
-          │  FullBuildInProgress │  InProgress ───────────────┘
-          ▼                      ▼
-       (loop)                 (loop)
+Edges are grouped by what drives them: **scheduling** (a queued task
+starts), **completion** (`BundleCompleted`), **file-change recovery**, and
+the **rebuild triggers** that enqueue work without a file change
+(access-driven `EnsureLatestBundleOutput`, programmatic `ModuleChanged`,
+manual `TriggerFullBuild`). Every rebuild trigger enqueues a task and then
+calls `schedule_build_if_stale`, which is the actual state-mutation site
+(§8) — so while a build is already running, a trigger only appends to the
+queue and the transition happens when the current task completes and the
+queue drains.
+
+```mermaid
+stateDiagram-v2
+    state "Failed { stage }" as Failed
+
+    [*] --> Initialized : new()
+    Initialized --> Idle : run() startup<br/>queue FullBuild + schedule
+
+    %% scheduling: schedule_build_if_stale pops a queued task and starts it
+    Idle --> FullBuildInProgress : schedule pops FullBuild
+    Idle --> InProgress : schedule pops Rebuild / Hmr / HmrRebuild
+
+    %% completion: BundleCompleted
+    FullBuildInProgress --> Idle : completed ok
+    FullBuildInProgress --> FullBuildFailed : completed err
+    InProgress --> Idle : completed ok → schedule
+    InProgress --> Failed : completed err<br/>(records stage)
+
+    %% file-change recovery from a failed build
+    FullBuildFailed --> FullBuildInProgress : file change<br/>queue FullBuild
+    Failed --> InProgress : file change<br/>queue Hmr / HmrRebuild
+
+    %% rebuild triggers (no file change)
+    Idle --> InProgress : EnsureLatestBundleOutput when stale<br/>queue empty Rebuild
+    Idle --> InProgress : ModuleChanged<br/>queue Rebuild
+    Idle --> FullBuildInProgress : TriggerFullBuild<br/>clear queue + FullBuild
+    Failed --> FullBuildInProgress : TriggerFullBuild
+    FullBuildFailed --> FullBuildInProgress : TriggerFullBuild
 ```
 
 ### Where each transition lives
 
+These are the `set_initial_build_state` call sites — the single mutation
+point, a convenient place to observe every transition.
+
 | Transition                                                         | Site                                           |
 | ------------------------------------------------------------------ | ---------------------------------------------- |
 | `Initialized → Idle`                                               | `run()` startup, `bundle_coordinator.rs:84-87` |
-| `Idle/Failed/FullBuildFailed → FullBuildInProgress` / `InProgress` | `schedule_build_if_stale`, `:352-356`          |
-| `FullBuildInProgress → FullBuildFailed`                            | `handle_bundle_completed`, `:263`              |
-| `FullBuildInProgress → Idle`                                       | `handle_bundle_completed`, `:268`              |
-| `InProgress → Failed`                                              | `handle_bundle_completed`, `:288`              |
-| `InProgress → Idle`                                                | `handle_bundle_completed`, `:293`              |
+| `Idle/Failed/FullBuildFailed → FullBuildInProgress` / `InProgress` | `schedule_build_if_stale`, `:378-380`          |
+| `FullBuildInProgress → FullBuildFailed`                            | `handle_bundle_completed`, `:286`              |
+| `FullBuildInProgress → Idle`                                       | `handle_bundle_completed`, `:291`              |
+| `InProgress → Failed { last_error_stage }`                         | `handle_bundle_completed`, `:311`              |
+| `InProgress → Idle`                                                | `handle_bundle_completed`, `:316`              |
 
-`set_initial_build_state` is the single mutation point — a convenient
-place to observe all transitions.
+### What enqueues a rebuild
+
+Each of these enqueues a `TaskInput` and calls `schedule_build_if_stale`;
+the state mutation itself is the `schedule_build_if_stale` row above. They
+are the distinct ways a build gets initiated — a file change is only one
+of them.
+
+| Trigger                                                      | Enqueues                       | Resulting state       | Site                                                |
+| ------------------------------------------------------------ | ------------------------------ | --------------------- | --------------------------------------------------- |
+| File change, steady state (`Idle` / `InProgress` / `Failed`) | `Hmr` or `HmrRebuild`          | `InProgress`          | `handle_file_changes`, `:202`                       |
+| File change, `FullBuildFailed`                               | `FullBuild` (clears the stash) | `FullBuildInProgress` | `handle_file_changes`, `:248`                       |
+| Browser access while stale (`EnsureLatestBundleOutput`)      | empty-files `Rebuild`          | `InProgress`          | `ensure_latest_bundle_output`, `:401` (push `:419`) |
+| Programmatic module change (`ModuleChanged`)                 | `Rebuild`                      | `InProgress`          | run loop, `:128-145`                                |
+| Manual full build (`TriggerFullBuild`)                       | clears queue, `FullBuild`      | `FullBuildInProgress` | `trigger_full_build`, `:457`                        |
 
 ---
 
@@ -323,8 +430,15 @@ state                                 → action
 FullBuildInProgress                   → stash files into
                                         queued_file_changes_waited_
                                         for_full_build (no task queued)
-Idle | InProgress | Failed            → queue Hmr (or HmrRebuild if
+Idle | InProgress                     → queue Hmr (or HmrRebuild if
                                         rebuild_strategy == Always),
+                                        then schedule_build_if_stale()
+Failed { last_error_stage: Hmr }      → queue Hmr (or HmrRebuild if
+                                        rebuild_strategy == Always),
+                                        then schedule_build_if_stale()
+Failed { last_error_stage: Rebuild }  → queue HmrRebuild
+                                        (unconditional — Rebuild-stage
+                                        failure must rebuild),
                                         then schedule_build_if_stale()
 FullBuildFailed                       → clear queued_file_changes,
                                         queue TaskInput::FullBuild,
@@ -338,12 +452,20 @@ Notes:
   they are stashed and replayed when the full build succeeds
   (`handle_bundle_completed` `:269-273` calls `handle_file_changes` with
   the drained set).
-- `Idle`, `InProgress`, and `Failed` are treated **identically** here —
-  all three queue an `Hmr`/`HmrRebuild`.
+- `Idle` and `InProgress` behave identically — both queue `Hmr`
+  (or `HmrRebuild` under `Always`).
+- `Failed` discriminates on `last_error_stage`. An `Hmr`-stage failure
+  recovers by re-running the same Hmr task (the `watch_change` hook and
+  HMR computation get a second chance). A `Rebuild`-stage failure left
+  the bundle output stale w.r.t. source, so the recovery task must
+  include a rebuild — `HmrRebuild` regardless of `rebuild_strategy`.
+  This realizes the Design principles §3 corollary.
 - The `Always` vs non-`Always` choice for `Hmr` vs `HmrRebuild` is the
-  `rebuild_strategy` option (see §9).
+  `rebuild_strategy` option (see §9). Only the `Idle`, `InProgress`, and
+  `Failed { Hmr }` arms honor it; `Failed { Rebuild }` overrides it.
 - `FullBuildFailed` is the one state whose file-change handling queues a
-  `FullBuild`.
+  `FullBuild`. Stage tracking is unnecessary because a full rebuild
+  covers every stage by construction.
 
 ---
 
@@ -431,12 +553,41 @@ a `HmrRebuild` mid-task.
 ## 10. `BundlingTask` — executing one unit of work
 
 `BundlingTask::run` (`bundling_task.rs:58-81`) calls `run_inner`, then
-sends `BundleCompleted` back to the coordinator with two booleans:
+sends `BundleCompleted` back to the coordinator with two fields:
 
-- `has_encountered_error` — `has_encountered_error` flag OR `run_inner`
-  returned `Err`.
-- `has_generated_bundle_output` — equals `has_rebuild_happen`, i.e.
-  whether the task actually performed a rebuild.
+- `error_stage: Option<ErrorStage>` — `None` on success; on error,
+  identifies which stage produced it.
+- `has_generated_bundle_output: bool` — equals `has_rebuild_happen`,
+  i.e. whether the task actually performed a rebuild.
+
+### Stage classification
+
+`BundlingTask` tracks two independent flags during `run_inner`
+(`hmr_errored`, `rebuild_errored`) and derives the reported
+`Option<ErrorStage>` via the precedence **`Rebuild > Hmr`**:
+
+| `rebuild_errored` | `hmr_errored` | reported `error_stage` |
+| ----------------- | ------------- | ---------------------- |
+| `true`            | any           | `Some(Rebuild)`        |
+| `false`           | `true`        | `Some(Hmr)`            |
+| `false`           | `false`       | `None`                 |
+
+`Rebuild` wins because of the auto-upgrade path (§9b): an `Hmr` task can
+be rewritten to `HmrRebuild` mid-task, then fail in rebuild. In that
+case both flags are set; reporting `Rebuild` is conservative — the next
+file change forces a rebuild, which is what's needed to confirm the fix.
+
+Set sites:
+
+| `run_inner` site                          | flag set          |
+| ----------------------------------------- | ----------------- |
+| `plugin_driver.watch_change` hook failure | `hmr_errored`     |
+| `generate_hmr_updates` failure            | `hmr_errored`     |
+| `rebuild()` (`incremental_*`) failure     | `rebuild_errored` |
+
+`watch_change` failures classify as `Hmr` because the next `Hmr` task
+re-runs the hook against the new changed files — sufficient retry
+without forcing a rebuild.
 
 `run_inner` (`bundling_task.rs:83-122`) does, in order:
 
@@ -456,7 +607,7 @@ true` and calls `rebuild()`.
 - Calls `bundler.compute_hmr_update_for_file_changes(...)`.
 - Scans the resulting updates; if any `is_full_reload()`, sets
   `has_full_reload_update = true`.
-- On error, sets `self.has_encountered_error = true`.
+- On error, sets `self.hmr_errored = true`.
 - Invokes the `on_hmr_updates` callback if configured.
 
 ### `rebuild` (`bundling_task.rs:189-223`)
@@ -472,7 +623,7 @@ true` and calls `rebuild()`.
   ```
 - Calls `bundler.incremental_write(scan_mode)` if `skip_write` is
   false, else `bundler.incremental_generate(scan_mode)`.
-- On error, sets `self.has_encountered_error = true`.
+- On error, sets `self.rebuild_errored = true`.
 - Invokes the `on_output` callback if configured.
 
 Only `TaskInput::FullBuild` produces `ScanMode::Full`. Every other
@@ -490,7 +641,9 @@ rebuilding task (`Rebuild`, `HmrRebuild`) produces `ScanMode::Partial`.
 ```rust
 current_bundling_future = None;
 update_watch_paths();                       // even on failure
-if has_encountered_error {
+if error_stage.is_some() {
+  // FullBuildFailed always recovers via FullBuild on next file change,
+  // so the originating stage is discarded here.
   state = FullBuildFailed;
   has_stale_bundle_output = true;
 } else {
@@ -510,8 +663,8 @@ if has_encountered_error {
 ```rust
 current_bundling_future = None;
 update_watch_paths();                       // register newly-pulled-in files
-if has_encountered_error {
-  state = Failed;
+if let Some(stage) = error_stage {
+  state = Failed { last_error_stage: stage };
   has_stale_bundle_output = true;
 } else {
   has_stale_bundle_output = !has_generated_bundle_output;
@@ -519,6 +672,10 @@ if has_encountered_error {
 }
 schedule_build_if_stale();                  // ALWAYS — drain the queue
 ```
+
+The stage carried into `Failed` is the one reported by `BundleCompleted`
+(§10 precedence). It's read on the next file change by §7 to choose
+between `Hmr` and `HmrRebuild`.
 
 Key facts:
 
@@ -551,6 +708,53 @@ It is consumed by `ensure_latest_bundle_output` (§13) to decide whether
 a lazy rebuild is needed before serving the full bundle. It is also
 surfaced in `CoordinatorStateSnapshot.has_stale_output` and thence
 `BundleState.has_stale_output`.
+
+### Companion: `last_build_errored`
+
+The snapshot also exposes `last_build_errored: bool` — `true` when the
+coordinator is in any error state (`FullBuildFailed` OR `Failed { .. }`).
+This is the predicate the binding consumer should pair with
+`has_stale_output` when deciding whether to kick an access-triggered
+regen: a stale-and-errored bundle must NOT be regenerated on access
+(Design principles §1), since the engine no-ops the request and the
+naive "promise resolved ⇒ build fresh" interpretation in the consumer
+leads to a spurious reload loop. It covers both initial-build failure
+(`FullBuildFailed`) and incremental failure (`Failed { .. }`) — the
+narrower initial-only predicate was removed as redundant.
+
+### Companion: `last_error_stage`
+
+The snapshot also exposes `last_error_stage: Option<ErrorStage>` — `Some`
+only in `Failed { last_error_stage }`, carrying the stage of the last
+incremental failure (§10). It is `None` on the success path and for
+`FullBuildFailed` (a full build covers every stage, so there is no single
+originating stage — detect that case with `last_build_errored` instead).
+It flows through `BundleState.last_error_stage` and
+`BindingBundleState.last_error_stage` (a `'Hmr' | 'Rebuild'` string union
+on the JS side).
+
+`Some(Hmr)` enables a deliberate **exception** to Design principles §3
+("file changes are the only recovery trigger"), scoped to the consumer
+rather than rolldown_dev: because HMR generation can itself be buggy, a
+consumer may, on a page load where `last_build_errored && last_error_stage
+== Hmr`, call `trigger_full_build` (§13e) before
+`ensure_latest_bundle_output` to force a full rebuild that bypasses the
+HMR path. FIFO channel ordering guarantees the `FullBuild` is scheduled
+before the ensure message is processed, so the access still waits for the
+fresh build. rolldown_dev itself stays conservative —
+`ensure_latest_bundle_output` still no-ops in every `Failed` /
+`FullBuildFailed` state (§13b). A `Rebuild`-stage or full-build failure is
+left alone; only a file change recovers those.
+
+This consumer-side escape hatch is wired up in the in-repo reference
+consumer: `FullBundleDevEnvironment.triggerBundleRegenerationIfStale`
+(`packages/test-dev-server/src/environments/full-bundle-dev-environment.ts`)
+calls `triggerFullBuild` on access when `lastBuildErrored &&
+lastErrorStage === 'Hmr'`. Covered end-to-end by the
+`hmr-full-bundle-mode` playground's `__tests__/hmr-error.spec.ts`: a
+syntax error fails HMR generation, and a reload then triggers a full
+build — observable as a new build running on mere access (it fails
+again on the still-broken source, landing in `FullBuildFailed`).
 
 ---
 
@@ -782,7 +986,7 @@ Beyond `ensure_latest_bundle_output`, the public methods on `DevEngine`
 | `trigger_full_build()`                           | sends `TriggerFullBuild` (fire-and-forget, compose with `ensure_latest_bundle_output` to wait) |
 | `wait_for_close()`                               | awaits the coordinator's join handle                                                           |
 | `wait_for_ongoing_bundle()`                      | `GetState`, awaits any running future                                                          |
-| `get_bundle_state()`                             | `GetState` → `BundleState { last_full_build_failed, has_stale_output }`                        |
+| `get_bundle_state()`                             | `GetState` → `BundleState { last_build_errored, has_stale_output }`                            |
 | `invalidate(caller, first_invalidated_by)`       | locks the bundler, calls `compute_update_for_calling_invalidate` per client                    |
 | `compile_lazy_entry(proxy_module_id, client_id)` | compiles a lazy entry; on success sends `ModuleChanged`                                        |
 | `close()`                                        | sends `Close`, runs `closeBundle`, awaits coordinator shutdown                                 |
@@ -799,7 +1003,263 @@ synthetic file changes and inspect coordinator state.
 
 ---
 
-## 16. Quick reference — concept-to-file map
+## 16. Error handling
+
+The dev engine has three error audiences. Naming them is important because
+they want different handling and the same `Result` can't be all things to
+all of them. The categories of error and the delivery channels then split by
+audience.
+
+### 16a. The three audiences
+
+- **End user** — the application developer using a framework built on top
+  of `rolldown_dev` (typically Vite). Writes source code and plugins. Sees
+  errors that originate from their own work — build errors, plugin
+  failures.
+- **Binding consumer** — the framework or tool integrating `rolldown_dev`
+  (typically Vite). Owns the engine lifecycle: constructs it, calls `run`,
+  routes HMR client messages into `invalidate`, calls `close` on shutdown.
+  Sees errors when it calls the engine at the wrong time (`invalidate`
+  after `close`, `ensure_latest_build_output` before `run`, etc.). They
+  are responsible for sequencing correctly; we surface the misuse so they
+  can detect their own bug.
+- **Us** — `rolldown_dev` itself. Sees invariant violations as panics
+  (§16g). These are bugs we shipped; neither user can recover from them
+  and a panic is the right way to make them loud.
+
+Errors split by audience:
+
+- **Build errors** → end user.
+- **Lifecycle errors** → binding consumer.
+- **Invariant violations** → panic (us).
+
+#### Build errors (end user)
+
+`BuildResult<T>` / `BatchedBuildDiagnostic` produced inside the bundler.
+Originate in user code or plugins (resolve, load, transform, plugin
+lifecycle hooks).
+
+Examples:
+
+- `Bundler::compute_hmr_update_for_file_changes` — diagnostics from HMR
+  computation, surfaced inside `BundlingTask::generate_hmr_updates`.
+- `Bundler::compute_update_for_calling_invalidate` — diagnostics from the
+  programmatic `invalidate()` path, surfaced by `DevEngine::invalidate`.
+- `Bundler::incremental_write` / `incremental_generate` — diagnostics from a
+  rebuild, surfaced inside `BundlingTask::rebuild`.
+- `plugin_driver.watch_change` — an `anyhow::Error` from a plugin's
+  `watchChange` hook, lifted into `BatchedBuildDiagnostic` at the
+  `BundlingTask::run_inner` call site.
+
+#### Lifecycle errors (binding consumer)
+
+`BuildResult<T>` produced by the `DevEngine` itself, not by the bundler.
+Originate from the engine's state machine: a method was called against a
+closed engine, the coordinator's mpsc channel was dropped mid-operation, an
+internal oneshot reply never arrived because the coordinator went away.
+
+Examples:
+
+- `create_error_if_closed()?` at the top of every `DevEngine` method that
+  touches the coordinator (`dev_engine.rs`).
+- `coordinator_sender.send(...).map_err_to_unhandleable().context(...)?`
+  after the engine has been closed.
+- `reply_receiver.await.map_err_to_unhandleable().context(...)?` when the
+  coordinator has shut down before responding.
+
+These are the binding consumer's responsibility — Vite must sequence its
+calls so they don't race with `close()`. When the race happens anyway we
+report rather than swallow (§16d), so the consumer can detect and fix the
+ordering bug.
+
+The two categories share the `BuildResult<T>` type today — there is no
+static distinction. Code that needs to react differently must inspect
+`DevEngine::is_closed()` first.
+
+### 16b. The two delivery channels
+
+**Throw (synchronous API)** — public napi methods that take a single caller
+and return a single result use `BindingResult<T> = Either<BindingErrors, T>`
+on the boundary, and the JS wrapper calls `unwrapBindingResult` to either
+return the success value or throw a `BundleError`.
+
+Used by: `invalidate`, `ensureLatestBuildOutput`, `getBundleState`,
+`waitForOngoingBundle`. The thrown error reaches whichever audience called
+the method:
+
+- `invalidate` is typically called by the binding consumer's HMR layer in
+  response to an end-user HMR client message. The thrown error is observed
+  by the consumer; whether to propagate it to the end user is the
+  consumer's decision.
+- `ensureLatestBuildOutput` is called by the consumer's dev-server
+  middleware before serving a request. The consumer handles or propagates.
+- `close`, `run`, lifecycle-shaped methods are consumer-driven by
+  construction.
+
+**Callback (async lifecycle)** — work that happens asynchronously inside a
+`BundlingTask` is reported through the `on_output` / `on_hmr_updates`
+callbacks registered when the engine was constructed (see §10).
+
+Used by: every error produced inside `BundlingTask::run_inner` —
+`watch_change`, `generate_hmr_updates`, `rebuild`. The consumer subscribes
+once at engine creation and is notified for every build's result. These
+callbacks are the canonical channel for build errors reaching the end user
+(via the consumer forwarding them into its own error overlay / HMR error
+display).
+
+Rule for picking the channel: **if the consumer cannot have set up a callback
+in advance (because the error originates from a one-shot call), throw;
+otherwise deliver to the callback**.
+
+### 16c. Error routing inside `BundlingTask`
+
+`run_inner` has three error-producing phases. Each phase owns the routing
+decision for its own errors; `run_inner` itself does not have a top-level
+error handler.
+
+| Phase                  | Callback used    | If callback registered     | If not registered      |
+| ---------------------- | ---------------- | -------------------------- | ---------------------- |
+| `watch_change` hooks   | `on_output`      | deliver, then return early | log only, return early |
+| `generate_hmr_updates` | `on_hmr_updates` | deliver, then may continue | log only, may stop     |
+| `rebuild`              | `on_output`      | deliver                    | log only               |
+
+A failure in a phase sets the matching per-stage flag (`hmr_errored` for
+`watch_change` / `generate_hmr_updates`, `rebuild_errored` for `rebuild`).
+At task end these collapse to `error_stage: Option<ErrorStage>` (precedence
+`Rebuild > Hmr`, §10), reported to the coordinator via `BundleCompleted {
+error_stage, .. }`. The coordinator uses it to transition into
+`FullBuildFailed` / `Failed { last_error_stage }` (§11) regardless of
+whether a callback was registered to receive the error itself.
+
+`generate_hmr_updates` returns `bool` — "may subsequent stages continue?" —
+preserving the pre-`BuildResult` short-circuit: rebuild is skipped only when
+an HMR error had no callback to surface it through (matching how the older
+`?` propagation behaved).
+
+`watch_change` is short-circuiting: if a plugin's `watchChange` hook fails,
+neither HMR generation nor rebuild can proceed safely, so `run_inner` returns
+early.
+
+### 16d. Engine-closed: surface to the binding consumer by default
+
+Lifecycle errors (engine closed, coordinator gone, channel dropped) are
+surfaced **to the binding consumer**, not silently swallowed. Vite needs
+to see that it called `invalidate` after `close` so it can fix the
+sequencing; swallowing hides the misuse and lets it metastasize.
+
+**Per-method exception**: a method MAY return `Ok` instead of the lifecycle
+error when "nothing to do, return" is the obviously correct answer for
+that method's semantics. The exception applies when:
+
+- The method is doing waiting / observation, not requesting work.
+- "The thing you were waiting on can no longer happen" is a complete and
+  honest answer.
+- A throw would force the consumer to write `try/catch` around a normal
+  shutdown event with no useful recovery action.
+
+Current methods that take the exception:
+
+- `DevEngine::wait_for_ongoing_bundle` (`dev_engine.rs:144-172`) — waiting
+  for an in-flight build that just won't happen anymore; returning `Ok` is
+  semantically correct. The doc comment on the method spells this out.
+- `BindingDevEngine::ensure_current_build_finish` (the napi wrapper used
+  by `DevEngine.ensureCurrentBuildFinish` in JS) — same shape, PR #9564.
+
+Every other lifecycle error path should surface. When adding a new method,
+**default to surfacing**; only take the exception when there's an
+affirmative semantic reason and document it on the method.
+
+### 16e. The conversion path: `BuildResult` → `BindingResult` → JS
+
+Three stops:
+
+1. **`BuildResult<T>`** (`Result<T, BatchedBuildDiagnostic>`) — the bundler's
+   native error type, used everywhere inside the rust crates.
+   `BatchedBuildDiagnostic` carries one or more `BuildDiagnostic`s.
+
+2. **`BindingResult<T>`** (`Either<BindingErrors, T>`,
+   `crates/rolldown_binding/src/types/error/mod.rs`) — the napi boundary
+   type. On the `Err` side, each `BuildDiagnostic` is converted to a
+   `BindingError` via `to_binding_error(diagnostic, cwd)`
+   (`crates/rolldown_binding/src/types/binding_outputs.rs:79`). The `cwd`
+   is required for `DiagnosticOptions` to format paths relative to the
+   project root. `BindingDevEngine` stores `cwd: Arc<Path>` so the struct
+   methods and the two callback closures share one allocation.
+
+3. **JS layer** (`packages/rolldown/src/utils/error.ts`) —
+   `unwrapBindingResult(container)` returns `T` on success or throws a
+   `BundleError` aggregating the individual `BindingError`s.
+   `normalizeBindingResult(container)` returns `T | Error` without throwing,
+   used by callbacks that don't have a useful `throw` semantic.
+
+### 16f. Conventions
+
+- **No `.expect()` / `.unwrap()` on `BuildResult` or any consumer-reachable
+  `Result`.** A panic crosses the napi FFI boundary and can crash the Node
+  process. `match` and route through the appropriate channel instead.
+- **`create_error_if_closed()` is the entry guard.** Every `DevEngine`
+  method that touches the coordinator runs it first. By default the
+  resulting error is surfaced to the binding consumer (§16d); methods that
+  take the "swallow as `Ok`" exception (§16d) must also handle the
+  mid-call closed-race at every `.send(...)` and `.recv()` site.
+- **Plugin errors are user-visible.** Never silently drop them; they always
+  reach `on_output` or `on_hmr_updates`.
+- **Each phase owns its delivery.** Inside `BundlingTask`, each phase
+  function handles its own error delivery; `run_inner` is not a centralized
+  error handler.
+- **`error_stage` is the coordinator signal, callbacks are the consumer
+  signal.** Both are produced on every error; the stage drives the state
+  machine, the callback notifies the user.
+
+### 16g. When to panic
+
+Not every `Result` in the dev engine should be routed. Some `.expect(...)` /
+`.unwrap()` calls are correct: they assert internal invariants — properties
+our own code guarantees — and a panic surfaces a programming bug rather than
+a runtime condition.
+
+The rule:
+
+- **Panic on invariant violations.** The codepath should be unreachable if
+  our own state-machine logic, shutdown ordering, or message-protocol
+  contracts are correct. If it fires we shipped a bug, and the panic makes
+  it loud rather than swallowing it into a silent log.
+- **Route runtime conditions.** Anything that depends on user code, plugin
+  behavior, filesystem state, network, races with consumer-driven lifecycle
+  events (e.g. `close()`), or input validation — route through the channels
+  in §16b. A panic on these would crash the Node process for something the
+  consumer must be able to observe and recover from.
+
+A useful test when deciding: _could this error be triggered by anything
+outside our crate?_ If yes, route it. If no, panic.
+
+Existing panic sites in `rolldown_dev` that are intentional, not punts:
+
+- `crates/rolldown_dev/src/watcher_event_handler.rs:10` —
+  `coordinator_tx.send(...).expect(...)`. The coordinator's mpsc receiver is
+  owned by the coordinator task, which only shuts down on the `Close`
+  message. The fs watcher cannot trigger that path; if its `send` fails, our
+  shutdown ordering is wrong.
+- `crates/rolldown_dev/src/bundling_task.rs:71` — same pattern on the final
+  `BundleCompleted` send. The coordinator awaits any in-flight `BundlingTask`
+  before processing `Close` (§4), so by construction the receiver is alive
+  when this send runs.
+- `crates/rolldown_dev/src/bundle_coordinator.rs:323, 420` —
+  `current_bundling_future.clone().unwrap()` is reachable only in states
+  `*InProgress`, where the state machine guarantees `Some(_)`. A `None` here
+  means a transition was missed.
+- `crates/rolldown_dev/src/dev_engine.rs:117` — `join_handle.await.unwrap()`
+  on the coordinator task. The coordinator's `run()` is internal code that
+  must not panic; a `JoinError` here means we introduced a panic in
+  coordinator logic and should fix _that_, not paper over the symptom.
+
+When adding new panic sites, document the invariant being asserted in the
+`.expect(...)` message so the next reader sees the contract without having to
+reconstruct it.
+
+---
+
+## 17. Quick reference — concept-to-file map
 
 | Concept                                        | File                                                            |
 | ---------------------------------------------- | --------------------------------------------------------------- |
@@ -810,6 +1270,7 @@ synthetic file changes and inspect coordinator state.
 | `CoordinatorState` enum                        | `crates/rolldown_dev/src/types/coordinator_state.rs`            |
 | `TaskInput` enum, merge rules                  | `crates/rolldown_dev/src/types/task_input.rs`                   |
 | `CoordinatorMsg` enum                          | `crates/rolldown_dev/src/types/coordinator_msg.rs`              |
+| `ErrorStage` enum                              | `crates/rolldown_dev/src/types/error_stage.rs`                  |
 | `RebuildStrategy` enum                         | `crates/rolldown_dev_common/src/types/rebuild_strategy.rs`      |
 | Incremental entry points, `with_cached_bundle` | `crates/rolldown/src/bundler/impl_bundler_incremental_build.rs` |
 | HMR entry points                               | `crates/rolldown/src/bundler/impl_bundler_hmr.rs`               |
@@ -844,7 +1305,7 @@ synthetic file changes and inspect coordinator state.
 - [lazy-compilation](./lazy-compilation.md) — lazy entry compilation,
   reached via `DevEngine::compile_lazy_entry` and the `ModuleChanged`
   message
-- [dev-server-browser-tests](./dev-server-browser-tests.md) — browser
+- [dev-server-test-harness](./dev-server-test-harness.md) — browser
   test harness for the dev server
 - `crates/rolldown_dev/` — dev engine implementation
 - `crates/rolldown_dev_common/` — `RebuildStrategy`, dev options
